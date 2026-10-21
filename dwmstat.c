@@ -2,6 +2,7 @@
  *
  * Sleeps in poll() and only wakes for:
  *   - the minute boundary (clock, battery time estimate, volume resync)
+ *     and the half minute (CPU/GPU temperature)
  *   - kernel uevents for power_supply / rfkill / bluetooth (AC plug, battery
  *     status, radio switches, Bluetooth connections)
  *   - rtnetlink link changes (Wi-Fi connect/disconnect)
@@ -11,6 +12,7 @@
 #define _GNU_SOURCE
 #include <dirent.h>
 #include <fcntl.h>
+#include <limits.h>
 #include <poll.h>
 #include <signal.h>
 #include <stdint.h>
@@ -25,6 +27,7 @@
 #include <time.h>
 #include <unistd.h>
 
+#include <linux/filter.h>
 #include <linux/netlink.h>
 #include <linux/rtnetlink.h>
 #include <X11/Xlib.h>
@@ -209,12 +212,25 @@ wifi(char *out, size_t n)
 	snprintf(out, n, "⇅ %s", up ? "on" : "off");
 }
 
+/* A battery that powers the laptop, not a mouse or headset. */
+static int
+sysbattery(const char *dir)
+{
+	char path[320], buf[32];
+
+	snprintf(path, sizeof(path), "%s/type", dir);
+	if (readstr(path, buf, sizeof(buf)) < 0 || strcmp(buf, "Battery"))
+		return 0;
+	snprintf(path, sizeof(path), "%s/scope", dir);
+	return !(readstr(path, buf, sizeof(buf)) == 0 && !strcmp(buf, "Device"));
+}
+
 static void
 battery(char *out, size_t n)
 {
 	DIR *d = opendir("/sys/class/power_supply");
 	struct dirent *e;
-	char dir[300], path[320], buf[32], status[32];
+	char dir[300], path[320], status[32];
 	long cap, now, rate, mins;
 
 	*out = '\0';
@@ -222,11 +238,7 @@ battery(char *out, size_t n)
 		if (e->d_name[0] == '.')
 			continue;
 		snprintf(dir, sizeof(dir), "/sys/class/power_supply/%s", e->d_name);
-		snprintf(path, sizeof(path), "%s/type", dir);
-		if (readstr(path, buf, sizeof(buf)) < 0 || strcmp(buf, "Battery"))
-			continue;
-		snprintf(path, sizeof(path), "%s/scope", dir); /* skip mice etc. */
-		if (readstr(path, buf, sizeof(buf)) == 0 && !strcmp(buf, "Device"))
+		if (!sysbattery(dir))
 			continue;
 		snprintf(path, sizeof(path), "%s/status", dir);
 		if ((cap = readnum(dir, "capacity")) < 0 ||
@@ -255,6 +267,37 @@ battery(char *out, size_t n)
 	}
 	if (d)
 		closedir(d);
+}
+
+/* CPU (k10temp Tctl) and GPU (amdgpu edge) temperature: "♨ 52°/49°".
+ * Found by hwmon name, since the hwmonN numbers can change between boots. */
+static void
+temps(char *out, size_t n)
+{
+	DIR *d = opendir("/sys/class/hwmon");
+	struct dirent *e;
+	char dir[300], path[320], name[32];
+	long cpu = -1, gpu = -1;
+
+	*out = '\0';
+	while (d && (e = readdir(d))) {
+		if (e->d_name[0] == '.')
+			continue;
+		snprintf(dir, sizeof(dir), "/sys/class/hwmon/%s", e->d_name);
+		snprintf(path, sizeof(path), "%s/name", dir);
+		if (readstr(path, name, sizeof(name)) < 0)
+			continue;
+		if (cpu < 0 && !strcmp(name, "k10temp"))
+			cpu = readnum(dir, "temp1_input");
+		else if (gpu < 0 && !strcmp(name, "amdgpu"))
+			gpu = readnum(dir, "temp1_input");
+	}
+	if (d)
+		closedir(d);
+	if (cpu >= 0 && gpu >= 0)
+		snprintf(out, n, "♨ %ld°/%ld°  ", (cpu + 500) / 1000, (gpu + 500) / 1000);
+	else if (cpu >= 0 || gpu >= 0)
+		snprintf(out, n, "♨ %ld°  ", ((cpu >= 0 ? cpu : gpu) + 500) / 1000);
 }
 
 /* The power plan from powerprofile's state file: "⚙ bal" when picked by hand,
@@ -293,6 +336,58 @@ nlsock(int proto, unsigned int groups)
 	return s;
 }
 
+/* While charging, the battery firmware re-reports itself about once a second
+ * (new voltage and energy, same status). Attach a socket filter that drops
+ * "change@<battery devpath>" uevents in the kernel, so they never wake us;
+ * battery percentage and time left are refreshed on the half-minute timer
+ * instead. The charger (ACAD, USB-C) is a separate device and still arrives
+ * at once. If anything fails, all uevents keep coming as before. */
+static void
+dropbattery(int fd)
+{
+	struct sock_filter f[2 + 2 * (256 / 4 + 2) + 2]; /* fits hdr; jumps < 255 */
+	struct sock_fprog prog = { .filter = f };
+	char dir[300], real[PATH_MAX], hdr[256];
+	struct dirent *e;
+	DIR *d;
+	int len = -1, i, k, found = 0;
+	unsigned short n = 0;
+	uint32_t v;
+
+	if (fd < 0 || !(d = opendir("/sys/class/power_supply")))
+		return;
+	while (!found && (e = readdir(d))) {
+		snprintf(dir, sizeof(dir), "/sys/class/power_supply/%s", e->d_name);
+		found = e->d_name[0] != '.' && sysbattery(dir);
+	}
+	closedir(d);
+	if (found && realpath(dir, real) && !strncmp(real, "/sys/", 5))
+		len = snprintf(hdr, sizeof(hdr), "change@%s", real + 4) + 1; /* with NUL */
+	if (len <= 0 || len > (int)sizeof(hdr))
+		return;
+
+	/* accept anything shorter than the header, else compare it piece by
+	 * piece (loads are big-endian); jf jumps to "accept", patched below */
+	f[n++] = (struct sock_filter)BPF_STMT(BPF_LD | BPF_W | BPF_LEN, 0);
+	f[n++] = (struct sock_filter)BPF_JUMP(BPF_JMP | BPF_JGE | BPF_K, len, 0, 0);
+	for (i = 0; i < len; i += k) {
+		k = len - i >= 4 ? 4 : len - i >= 2 ? 2 : 1;
+		v = 0;
+		for (int j = 0; j < k; j++)
+			v = v << 8 | (unsigned char)hdr[i + j];
+		f[n++] = (struct sock_filter)BPF_STMT(BPF_LD | BPF_ABS |
+		         (k == 4 ? BPF_W : k == 2 ? BPF_H : BPF_B), i);
+		f[n++] = (struct sock_filter)BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, v, 0, 0);
+	}
+	f[n++] = (struct sock_filter)BPF_STMT(BPF_RET | BPF_K, 0);          /* drop */
+	f[n++] = (struct sock_filter)BPF_STMT(BPF_RET | BPF_K, 0xffffffff); /* accept */
+	for (i = 0; i < n; i++)
+		if (BPF_CLASS(f[i].code) == BPF_JMP)
+			f[i].jf = n - 1 - i - 1;
+	prog.len = n;
+	setsockopt(fd, SOL_SOCKET, SO_ATTACH_FILTER, &prog, sizeof(prog));
+}
+
 /* Drain a netlink socket; return 1 if anything relevant arrived. */
 static int
 drain(int fd, int uevent)
@@ -320,7 +415,7 @@ drain(int fd, int uevent)
 int
 main(void)
 {
-	char pp[32], bri[32], vol[32], bt[32], net[32], bat[48], clk[64];
+	char pp[32], tmp[48], bri[32], vol[32], bt[32], net[32], bat[48], clk[64];
 	char status[256], last[256] = "";
 	struct signalfd_siginfo si;
 	struct pollfd fds[4];
@@ -328,7 +423,7 @@ main(void)
 	sigset_t mask;
 	Display *dpy;
 	time_t t;
-	int timeout, update;
+	int timeout, update, minute;
 
 	if (!(dpy = XOpenDisplay(NULL))) {
 		fputs("dwmstat: cannot open display\n", stderr);
@@ -343,12 +438,14 @@ main(void)
 
 	fds[0].fd = signalfd(-1, &mask, SFD_CLOEXEC | SFD_NONBLOCK);
 	fds[1].fd = nlsock(NETLINK_KOBJECT_UEVENT, 1);
+	dropbattery(fds[1].fd);
 	fds[2].fd = nlsock(NETLINK_ROUTE, RTMGRP_LINK);
 	fds[3].fd = ConnectionNumber(dpy); /* readable on X shutdown: exit with X */
 	for (int i = 0; i < 4; i++)
 		fds[i].events = POLLIN;
 
 	volume(vol, sizeof(vol));
+	temps(tmp, sizeof(tmp));
 	for (;;) {
 		plan(pp, sizeof(pp));
 		brightness(bri, sizeof(bri));
@@ -357,8 +454,8 @@ main(void)
 		battery(bat, sizeof(bat));
 		t = time(NULL);
 		strftime(clk, sizeof(clk), "%a %d %b %H:%M", localtime(&t));
-		snprintf(status, sizeof(status), "%s%s%s  %s  %s%s  %s ",
-		         pp, bri, vol, bt, net, bat, clk);
+		snprintf(status, sizeof(status), "%s%s%s%s  %s  %s%s  %s ",
+		         pp, tmp, bri, vol, bt, net, bat, clk);
 		if (strcmp(status, last)) {
 			XStoreName(dpy, DefaultRootWindow(dpy), status);
 			XFlush(dpy);
@@ -366,13 +463,18 @@ main(void)
 		}
 
 		do {
-			/* sleep until just after the next minute boundary */
+			/* sleep until just after the next half-minute boundary.
+			 * Temperatures are read only here, not on events (the battery
+			 * sends one a second while charging); volume only on the minute */
 			clock_gettime(CLOCK_REALTIME, &ts);
-			timeout = 60000 - (int)(ts.tv_sec % 60) * 1000 -
+			timeout = 30000 - (int)(ts.tv_sec % 30) * 1000 -
 			          (int)(ts.tv_nsec / 1000000) + 20;
+			minute = ts.tv_sec % 60 >= 30;
 			update = 0;
 			if (poll(fds, 4, timeout) == 0) {
-				volume(vol, sizeof(vol));
+				temps(tmp, sizeof(tmp));
+				if (minute)
+					volume(vol, sizeof(vol));
 				break;
 			}
 			if (fds[0].revents & POLLIN) {

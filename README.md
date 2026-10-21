@@ -1,6 +1,6 @@
 # dwmstat
 
-A status bar program for dwm in one C file: the power plan, brightness, volume, Bluetooth, Wi-Fi, battery with time left, and the clock, written to the root window name that dwm shows. Unlike status programs that redraw on a timer, it sleeps until something changes: the kernel's uevents and network link messages, a signal from the scripts that change volume or brightness, or the next minute for the clock. It is made for one laptop (HP OmniBook 7, Ryzen AI 9 HX 475, Gentoo with dwm, PipeWire and Bluetooth started on demand). It never starts PipeWire or bluetoothd, it only looks at whether they are running.
+A status bar program for dwm in one C file: the power plan, CPU and GPU temperature, brightness, volume, Bluetooth, Wi-Fi, battery with time left, and the clock, written to the root window name that dwm shows. Unlike status programs that redraw on a timer, it sleeps until something changes: the kernel's uevents and network link messages, a signal from the scripts that change volume or brightness, or the next half minute for the clock and temperatures. It is made for one laptop (HP OmniBook 7, Ryzen AI 9 HX 475, Gentoo with dwm, PipeWire and Bluetooth started on demand). It never starts PipeWire or bluetoothd, it only looks at whether they are running.
 
 **Status:** working, in daily use since October 2026 on the target laptop.
 
@@ -9,11 +9,12 @@ A status bar program for dwm in one C file: the power plan, brightness, volume, 
 ## Features
 
 - **Power plan** from the `powerprofile` script's state file (`/run/powerprofile`): `⚙ bal` for a plan picked by hand, `⚙ auto:bal` when it follows the charger (bat, bal, perf, game). Shown only if the file exists.
+- **Temperature:** `♨ 52°/49°`, the CPU (`k10temp` Tctl) then the GPU (`amdgpu` edge), found by hwmon name and read every 30 seconds.
 - **Brightness** from `/sys/class/backlight`.
 - **Volume** from `wpctl` (PipeWire's default sink), with "mute"; "off" when PipeWire isn't running. A stale socket from a killed daemon counts as off.
 - **Bluetooth:** off, on, or the number of connected devices, read from the HCI device and its links in sysfs. No bluez libraries needed.
 - **Wi-Fi:** on when a wireless interface's link is up.
-- **Battery:** percentage, ⚡…+ while charging, and the time left while discharging, from the battery's own energy and power readings.
+- **Battery:** percentage, ⚡…+ while charging, and the time left while discharging, from the battery's own energy and power readings, refreshed every 30 seconds and at once when the charger is plugged or unplugged.
 - **Clock:** day, date and time, updated on the minute.
 - **No polling.** Between events it is blocked in `poll()`: about 5 wakeups a minute on an idle laptop.
 - **Exits with X:** when the X server goes away, so it never outlives a session.
@@ -58,10 +59,11 @@ Battery, power source, Wi-Fi and Bluetooth connections need no signal: they come
 - **One `poll()` over four descriptors:**
   - a `signalfd` for SIGUSR1 (update) and SIGTERM/SIGINT/SIGHUP (exit);
   - a `NETLINK_KOBJECT_UEVENT` socket, filtered to the `power_supply`, `rfkill` and `bluetooth` subsystems (plugging in, battery status, radio switches, Bluetooth links);
+  - a socket filter on it drops the battery's own `change` uevents in the kernel: while charging, the firmware re-reports the battery about once a second, which would wake dwmstat 60 times a minute. Battery percentage and time left come from the half-minute timer instead; the charger (`ACAD`, USB-C) is a separate device and still shows at once;
   - a `NETLINK_ROUTE` socket for link changes (Wi-Fi connecting or dropping);
   - the X connection, readable when the server shuts down.
-- **The timeout** is computed to land 20 ms after the next minute boundary, so the clock changes on time with one wakeup a minute.
-- **Volume** is the only value that needs another program (`wpctl`), so it is read only on SIGUSR1 and once a minute, never on other events. A hung `wpctl` is killed after one second.
+- **The timeout** is computed to land 20 ms after the next half-minute boundary, so the clock changes on time and the temperatures refresh with two wakeups a minute.
+- **Volume** is the only value that needs another program (`wpctl`), so it is read only on SIGUSR1 and once a minute (not on the half-minute wakeup), never on other events. A hung `wpctl` is killed after one second.
 - **The root window name** is only set when the text changed, so dwm doesn't redraw its bar for nothing.
 
 ## Measurements
