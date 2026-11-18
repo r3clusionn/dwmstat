@@ -8,6 +8,8 @@
  *   - rtnetlink link changes (Wi-Fi connect/disconnect)
  *   - SIGUSR1, sent by bl/vol/audio/bt-toggle/powerprofile after they change something
  * It never starts PipeWire or bluetoothd: it only looks at their state.
+ * Each wake it also reads a 512x512 corner of the screen and throws it away:
+ * see gpucache().
  */
 #define _GNU_SOURCE
 #include <dirent.h>
@@ -31,6 +33,25 @@
 #include <linux/netlink.h>
 #include <linux/rtnetlink.h>
 #include <X11/Xlib.h>
+#include <X11/Xutil.h>
+
+/* Mesa's GPU buffer cache (radeonsi, used by X's glamor) only frees expired
+ * buffers when it allocates or frees another one, which an idle X server never
+ * does: after a burst of drawing (login, a full-screen read) X kept up to ~35 MiB
+ * of buffers it had already freed in system RAM until something drew again.
+ * A small screen read makes X free and reallocate a staging buffer, and that
+ * releases everything older than half a second. Costs one 1 MiB copy per wake. */
+static void
+gpucache(Display *dpy)
+{
+	int s = DefaultScreen(dpy);
+	int w = DisplayWidth(dpy, s) < 512 ? DisplayWidth(dpy, s) : 512;
+	int h = DisplayHeight(dpy, s) < 512 ? DisplayHeight(dpy, s) : 512;
+	XImage *im = XGetImage(dpy, DefaultRootWindow(dpy), 0, 0, w, h, AllPlanes, ZPixmap);
+
+	if (im)
+		XDestroyImage(im);
+}
 
 /* from bluez lib/hci.h; avoids a bluez-libs build dependency */
 #define BTPROTO_HCI   1
@@ -461,6 +482,7 @@ main(void)
 			XFlush(dpy);
 			memcpy(last, status, sizeof(last));
 		}
+		gpucache(dpy);
 
 		do {
 			/* sleep until just after the next half-minute boundary.
