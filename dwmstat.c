@@ -30,8 +30,11 @@
 #include <unistd.h>
 
 #include <linux/filter.h>
+#include <linux/genetlink.h>
 #include <linux/netlink.h>
+#include <linux/nl80211.h>
 #include <linux/rtnetlink.h>
+#include <net/if.h>
 #include <X11/Xlib.h>
 #include <X11/Xutil.h>
 
@@ -106,7 +109,7 @@ brightness(char *out, size_t n)
 		max = readnum(dir, "max_brightness");
 		cur = readnum(dir, "brightness");
 		if (max > 0 && cur >= 0) {
-			snprintf(out, n, "☀ %ld%%  ", (cur * 100 + max / 2) / max);
+			snprintf(out, n, "󰃠 %ld%%", (cur * 100 + max / 2) / max);
 			break;
 		}
 	}
@@ -143,11 +146,11 @@ volume(char *out, size_t n)
 	int p[2], fd;
 
 	if (!pipewire_up()) {
-		snprintf(out, n, "♪ off");
+		snprintf(out, n, "󰖁 off");
 		return;
 	}
 	if (pipe2(p, O_CLOEXEC) < 0 || (pid = fork()) < 0) {
-		snprintf(out, n, "♪ ?");
+		snprintf(out, n, "󰖁 ?");
 		return;
 	}
 	if (pid == 0) {
@@ -174,11 +177,14 @@ volume(char *out, size_t n)
 	kill(pid, SIGKILL); /* no-op if it already exited; stops a hung wpctl */
 	waitpid(pid, NULL, 0);
 
-	if (sscanf(buf, "Volume: %f", &v) == 1)
-		snprintf(out, n, "♪ %d%%%s", (int)(v * 100 + 0.5),
-		         strstr(buf, "MUTED") ? " mute" : "");
-	else
-		snprintf(out, n, "♪ ?");
+	if (sscanf(buf, "Volume: %f", &v) == 1) {
+		int pct = (int)(v * 100 + 0.5);
+		/* muted, low, medium, high speaker */
+		const char *icon = strstr(buf, "MUTED") ? "󰝟" : pct < 34 ? "󰕿" : pct < 67 ? "󰖀" : "󰕾";
+		snprintf(out, n, "%s %d%%", icon, pct);
+	} else {
+		snprintf(out, n, "󰖁 ?");
+	}
 }
 
 static void
@@ -190,13 +196,19 @@ bluetooth(char *out, size_t n)
 	int s, conns = 0;
 	DIR *d;
 
+	/* bt-toggle unloads the stack when Bluetooth is off; socket(AF_BLUETOOTH) would then make
+	 * the kernel spawn modprobe for net-pf-31 on every refresh (blacklisted, so it only wastes time) */
+	if (access("/sys/module/bluetooth", F_OK)) {
+		snprintf(out, n, "󰂲 off");
+		return;
+	}
 	if ((s = socket(AF_BLUETOOTH, SOCK_RAW | SOCK_CLOEXEC, BTPROTO_HCI)) >= 0) {
 		if (ioctl(s, HCIGETDEVINFO, info) == 0)
 			memcpy(&flags, info + HCI_FLAGS_OFF, sizeof(flags));
 		close(s);
 	}
 	if (!(flags & HCI_UP)) {
-		snprintf(out, n, "Ƀ off");
+		snprintf(out, n, "󰂲 off");
 		return;
 	}
 	/* each ACL link shows up as /sys/class/bluetooth/hciX:HANDLE */
@@ -207,9 +219,100 @@ bluetooth(char *out, size_t n)
 		closedir(d);
 	}
 	if (conns)
-		snprintf(out, n, "Ƀ %d", conns);
+		snprintf(out, n, "󰂱 %d", conns);
 	else
-		snprintf(out, n, "Ƀ on");
+		snprintf(out, n, "󰂯 on");
+}
+
+/* the webcam driver is only loaded while cam-toggle (F12) has it on */
+static void
+camera(char *out, size_t n)
+{
+	snprintf(out, n, "%s", access("/sys/module/uvcvideo", F_OK) ? "" : "󰖠 cam");
+}
+
+/* walk the netlink attributes in [start, start+rem) */
+#define NLA_EACH(a, start, rem) \
+	for (a = (struct nlattr *)(start); (rem) >= (int)NLA_HDRLEN && a->nla_len >= NLA_HDRLEN && \
+	     a->nla_len <= (rem); (rem) -= NLA_ALIGN(a->nla_len), a = (struct nlattr *)((char *)a + NLA_ALIGN(a->nla_len)))
+
+/* Signal of the access point we are associated with, in dBm, straight from nl80211 (the kernel has
+ * no wireless extensions, so there is no /proc/net/wireless). Returns 1 if unknown. No fork. */
+static int
+wifi_dbm(const char *ifc)
+{
+	static int fam = -1;
+	struct { struct nlmsghdr n; struct genlmsghdr g; char buf[64]; } req;
+	struct sockaddr_nl sa = { .nl_family = AF_NETLINK };
+	struct timeval tv = { 1, 0 };
+	char resp[8192];
+	struct nlattr *a, *b;
+	struct nlmsghdr *h;
+	unsigned int idx = if_nametoindex(ifc);
+	int s, len, rem, rem2, dbm = 1, avg = 1, done = 0;
+
+	if (!idx || (s = socket(AF_NETLINK, SOCK_RAW | SOCK_CLOEXEC, NETLINK_GENERIC)) < 0)
+		return 1;
+	setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+	if (fam < 0) { /* resolve the nl80211 family id once */
+		memset(&req, 0, sizeof(req));
+		req.n.nlmsg_type = GENL_ID_CTRL;
+		req.n.nlmsg_flags = NLM_F_REQUEST;
+		req.g.cmd = CTRL_CMD_GETFAMILY;
+		req.g.version = 1;
+		a = (struct nlattr *)req.buf;
+		a->nla_type = CTRL_ATTR_FAMILY_NAME;
+		a->nla_len = NLA_HDRLEN + sizeof("nl80211");
+		memcpy((char *)a + NLA_HDRLEN, "nl80211", sizeof("nl80211"));
+		req.n.nlmsg_len = NLMSG_LENGTH(GENL_HDRLEN + NLA_ALIGN(a->nla_len));
+		if (sendto(s, &req, req.n.nlmsg_len, 0, (struct sockaddr *)&sa, sizeof(sa)) < 0 ||
+		    (len = recv(s, resp, sizeof(resp), 0)) <= 0)
+			goto out;
+		h = (struct nlmsghdr *)resp;
+		if (!NLMSG_OK(h, len) || h->nlmsg_type == NLMSG_ERROR)
+			goto out;
+		rem = h->nlmsg_len - NLMSG_LENGTH(GENL_HDRLEN);
+		NLA_EACH(a, (char *)NLMSG_DATA(h) + GENL_HDRLEN, rem)
+			if ((a->nla_type & NLA_TYPE_MASK) == CTRL_ATTR_FAMILY_ID)
+				fam = *(uint16_t *)((char *)a + NLA_HDRLEN);
+		if (fam < 0)
+			goto out;
+	}
+	memset(&req, 0, sizeof(req));
+	req.n.nlmsg_type = fam;
+	req.n.nlmsg_flags = NLM_F_REQUEST | NLM_F_DUMP;
+	req.g.cmd = NL80211_CMD_GET_STATION;
+	a = (struct nlattr *)req.buf;
+	a->nla_type = NL80211_ATTR_IFINDEX;
+	a->nla_len = NLA_HDRLEN + sizeof(idx);
+	memcpy((char *)a + NLA_HDRLEN, &idx, sizeof(idx));
+	req.n.nlmsg_len = NLMSG_LENGTH(GENL_HDRLEN + NLA_ALIGN(a->nla_len));
+	if (sendto(s, &req, req.n.nlmsg_len, 0, (struct sockaddr *)&sa, sizeof(sa)) < 0)
+		goto out;
+	while (!done && (len = recv(s, resp, sizeof(resp), 0)) > 0) {
+		for (h = (struct nlmsghdr *)resp; NLMSG_OK(h, len); h = NLMSG_NEXT(h, len)) {
+			if (h->nlmsg_type == NLMSG_DONE || h->nlmsg_type == NLMSG_ERROR) {
+				done = 1;
+				break;
+			}
+			rem = h->nlmsg_len - NLMSG_LENGTH(GENL_HDRLEN);
+			NLA_EACH(a, (char *)NLMSG_DATA(h) + GENL_HDRLEN, rem) {
+				if ((a->nla_type & NLA_TYPE_MASK) != NL80211_ATTR_STA_INFO)
+					continue;
+				rem2 = a->nla_len - NLA_HDRLEN;
+				NLA_EACH(b, (char *)a + NLA_HDRLEN, rem2) {
+					int8_t v = *(int8_t *)((char *)b + NLA_HDRLEN);
+					if ((b->nla_type & NLA_TYPE_MASK) == NL80211_STA_INFO_SIGNAL)
+						dbm = v;
+					else if ((b->nla_type & NLA_TYPE_MASK) == NL80211_STA_INFO_SIGNAL_AVG)
+						avg = v;
+				}
+			}
+		}
+	}
+out:
+	close(s);
+	return avg <= 0 ? avg : dbm;
 }
 
 static void
@@ -217,20 +320,34 @@ wifi(char *out, size_t n)
 {
 	DIR *d = opendir("/sys/class/net");
 	struct dirent *e;
-	char path[300], state[16];
-	int up = 0;
+	char path[300], state[16], ifc[32] = "";
+	int up = 0, pct, dbm;
 
 	while (d && (e = readdir(d))) {
 		snprintf(path, sizeof(path), "/sys/class/net/%s/phy80211", e->d_name);
 		if (e->d_name[0] == '.' || access(path, F_OK) < 0)
 			continue;
 		snprintf(path, sizeof(path), "/sys/class/net/%s/operstate", e->d_name);
-		if (readstr(path, state, sizeof(state)) == 0 && !strcmp(state, "up"))
+		if (readstr(path, state, sizeof(state)) == 0 && !strcmp(state, "up")) {
 			up = 1;
+			snprintf(ifc, sizeof(ifc), "%.31s", e->d_name);
+		}
 	}
 	if (d)
 		closedir(d);
-	snprintf(out, n, "⇅ %s", up ? "on" : "off");
+	if (!up) {
+		snprintf(out, n, "󰤮 off");
+		return;
+	}
+	if ((dbm = wifi_dbm(ifc)) > 0) {
+		snprintf(out, n, "󰤨 on");
+		return;
+	}
+	/* -50 dBm or better = 100 %, -100 dBm = 0 % */
+	pct = 2 * (dbm + 100);
+	pct = pct > 100 ? 100 : pct < 0 ? 0 : pct;
+	/* 1-4 bars */
+	snprintf(out, n, "%s %d%%", pct >= 75 ? "󰤨" : pct >= 50 ? "󰤥" : pct >= 25 ? "󰤢" : "󰤟", pct);
 }
 
 /* A battery that powers the laptop, not a mouse or headset. */
@@ -266,8 +383,13 @@ battery(char *out, size_t n)
 		    readstr(path, status, sizeof(status)) < 0)
 			continue;
 
+		/* upright battery that fills in 10 % steps; lightning versions while charging */
+		static const char *lvl[] = { "󰂎", "󰁺", "󰁻", "󰁼", "󰁽", "󰁾", "󰁿", "󰂀", "󰂁", "󰂂", "󰁹" };
+		static const char *chg[] = { "󰢜", "󰢜", "󰂆", "󰂇", "󰂈", "󰢝", "󰂉", "󰢞", "󰂊", "󰂋", "󰂅" };
+		int i = cap < 0 ? 0 : cap > 100 ? 10 : (int)((cap + 5) / 10);
+
 		if (!strcmp(status, "Charging")) {
-			snprintf(out, n, "  ⚡%ld%%+", cap);
+			snprintf(out, n, "%s %ld%%", chg[i], cap);
 		} else if (!strcmp(status, "Discharging")) {
 			if ((now = readnum(dir, "energy_now")) >= 0)
 				rate = readnum(dir, "power_now");
@@ -277,12 +399,13 @@ battery(char *out, size_t n)
 				rate = -1;
 			if (rate > 0) {
 				mins = now * 60 / rate;
-				snprintf(out, n, "  ⚡%ld%% %ld:%02ld", cap, mins / 60, mins % 60);
+				snprintf(out, n, "%s %ld%% %ld:%02ld", lvl[i], cap, mins / 60, mins % 60);
 			} else {
-				snprintf(out, n, "  ⚡%ld%%", cap);
+				snprintf(out, n, "%s %ld%%", lvl[i], cap);
 			}
 		} else {
-			snprintf(out, n, "  ⚡%ld%%", cap);
+			/* on the charger but not charging (full, or held at the charge limit) */
+			snprintf(out, n, "󰚥 %ld%%", cap);
 		}
 		break;
 	}
@@ -316,9 +439,9 @@ temps(char *out, size_t n)
 	if (d)
 		closedir(d);
 	if (cpu >= 0 && gpu >= 0)
-		snprintf(out, n, "♨ %ld°/%ld°  ", (cpu + 500) / 1000, (gpu + 500) / 1000);
+		snprintf(out, n, "󰔏 %ld°/%ld°", (cpu + 500) / 1000, (gpu + 500) / 1000);
 	else if (cpu >= 0 || gpu >= 0)
-		snprintf(out, n, "♨ %ld°  ", ((cpu >= 0 ? cpu : gpu) + 500) / 1000);
+		snprintf(out, n, "󰔏 %ld°", ((cpu >= 0 ? cpu : gpu) + 500) / 1000);
 }
 
 /* The power plan from powerprofile's state file: "⚙ bal" when picked by hand,
@@ -326,11 +449,12 @@ temps(char *out, size_t n)
 static void
 plan(char *out, size_t n)
 {
-	static const char *names[][2] = {
-		{ "battery", "bat" }, { "balanced", "bal" }, { "performance", "perf" }, { "gaming", "game" },
+	/* plan, short name, speedometer slow/medium/full or gamepad */
+	static const char *names[][3] = {
+		{ "battery", "bat", "󰾆" }, { "balanced", "bal", "󰾅" }, { "performance", "perf", "󰓅" }, { "gaming", "game", "󰊗" },
 	};
 	char buf[64], name[32] = "", how[16] = "";
-	const char *s;
+	const char *s, *icon = "󰓅";
 	size_t i;
 
 	*out = '\0';
@@ -339,9 +463,11 @@ plan(char *out, size_t n)
 		return;
 	s = name;
 	for (i = 0; i < sizeof(names) / sizeof(*names); i++)
-		if (!strcmp(name, names[i][0]))
+		if (!strcmp(name, names[i][0])) {
 			s = names[i][1];
-	snprintf(out, n, "⚙ %s%s  ", strcmp(how, "pinned") ? "auto:" : "", s);
+			icon = names[i][2];
+		}
+	snprintf(out, n, "%s %s%s", icon, strcmp(how, "pinned") ? "auto:" : "", s);
 }
 
 static int
@@ -436,7 +562,7 @@ drain(int fd, int uevent)
 int
 main(void)
 {
-	char pp[32], tmp[48], bri[32], vol[32], bt[32], net[32], bat[48], clk[64];
+	char pp[32], tmp[48], bri[32], vol[32], bt[32], cam[16], net[32], bat[48], clk[64];
 	char status[256], last[256] = "";
 	struct signalfd_siginfo si;
 	struct pollfd fds[4];
@@ -471,12 +597,27 @@ main(void)
 		plan(pp, sizeof(pp));
 		brightness(bri, sizeof(bri));
 		bluetooth(bt, sizeof(bt));
+		camera(cam, sizeof(cam));
 		wifi(net, sizeof(net));
 		battery(bat, sizeof(bat));
 		t = time(NULL);
 		strftime(clk, sizeof(clk), "%a %d %b %H:%M", localtime(&t));
-		snprintf(status, sizeof(status), "%s%s%s%s  %s  %s%s  %s ",
-		         pp, tmp, bri, vol, bt, net, bat, clk);
+		{
+			/* "a | b | c": empty fields (no backlight, camera off, ...) are skipped */
+			const char *parts[] = { pp, tmp, bri, vol, bt, cam, net, bat, clk };
+			size_t len = 0;
+
+			status[0] = '\0';
+			for (size_t i = 0; i < sizeof(parts) / sizeof(*parts); i++) {
+				if (!*parts[i])
+					continue;
+				len += snprintf(status + len, sizeof(status) - len, "%s%s",
+				                len ? " | " : "", parts[i]);
+				if (len >= sizeof(status))
+					len = sizeof(status) - 1;
+			}
+			snprintf(status + len, sizeof(status) - len, " ");
+		}
 		if (strcmp(status, last)) {
 			XStoreName(dpy, DefaultRootWindow(dpy), status);
 			XFlush(dpy);
